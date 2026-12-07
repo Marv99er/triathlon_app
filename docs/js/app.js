@@ -6,7 +6,7 @@ import { applyStoredTheme } from './settings.js';
 import { renderDashboardPage } from './dashboard.js';
 import { renderPlanPage } from './plan.js';
 import { renderLogPage, setOnDataChanged as setLogDataChanged } from './log.js';
-import { renderStrengthPage, setOnDataChanged as setStrengthDataChanged } from './strength.js';
+import { renderStrengthPage, restoreStrengthDraft, setOnDataChanged as setStrengthDataChanged } from './strength.js';
 import { renderCompetitionsPage, setOnDataChanged as setCompetitionsDataChanged } from './competitions.js';
 
 applyStoredTheme();
@@ -62,6 +62,8 @@ setStrengthDataChanged(refreshActivePage);
 setCompetitionsDataChanged(refreshActivePage);
 
 showPage('dashboard');
+// Wurde die App im Hintergrund vom System beendet, kommt das offene Krafttraining zurück.
+restoreStrengthDraft().catch(() => {});
 
 // Garmin-Abgleich beim Öffnen und beim Zurückkehren in die App; leise, außer bei falschem Schlüssel.
 async function syncGarmin() {

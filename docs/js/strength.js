@@ -173,7 +173,40 @@ function newSet({ weightKg = null, reps = null, ghost = null } = {}) {
   return { id: uuid(), weightKg, reps, ghost, active: false, adopted: { weight: false, reps: false } };
 }
 
-export function openStrengthSessionForm({ existingWorkout, routine, repeatFrom }) {
+// ---------- Entwurf des laufenden Trainings ----------
+// iOS beendet eine Web-App im Hintergrund oft still und lädt sie beim Zurückkehren neu (z. B. nach einem Blick
+// auf die Stoppuhr). Damit dabei nichts verloren geht, liegt das offene Training laufend als Entwurf auf dem Gerät.
+
+const DRAFT_KEY = 'trilog-strength-draft';
+const DRAFT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function readDraft() {
+  try {
+    const draft = JSON.parse(localStorage.getItem(DRAFT_KEY));
+    if (!draft || !Array.isArray(draft.exercises)) return null;
+    if (Date.now() - draft.savedAt > DRAFT_MAX_AGE_MS) { clearDraft(); return null; }
+    return draft;
+  } catch { return null; }
+}
+
+function writeDraft(draft) {
+  try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ ...draft, savedAt: Date.now() })); } catch {}
+}
+
+function clearDraft() {
+  try { localStorage.removeItem(DRAFT_KEY); } catch {}
+}
+
+// Beim Start der App: ein nicht gesichertes Training wieder öffnen, genau so, wie es verlassen wurde.
+export async function restoreStrengthDraft() {
+  const draft = readDraft();
+  if (!draft) return false;
+  const existingWorkout = draft.existingWorkoutId ? await db.get('workouts', draft.existingWorkoutId) : null;
+  openStrengthSessionForm({ existingWorkout: existingWorkout || undefined, draft });
+  return true;
+}
+
+export function openStrengthSessionForm({ existingWorkout, routine, repeatFrom, draft }) {
   const isEditing = !!existingWorkout;
   let sessionName = existingWorkout?.routineName || repeatFrom?.routineName || routine?.name || '';
   // Neue Einheiten starten jetzt; ohne Endzeit gilt beim Sichern die aktuelle Uhrzeit (live im Studio mitloggen).
@@ -188,7 +221,15 @@ export function openStrengthSessionForm({ existingWorkout, routine, repeatFrom }
   let sessionNotes = existingWorkout?.notes || '';
 
   let exercises;
-  if (existingWorkout) {
+  if (draft) {
+    sessionName = draft.sessionName || '';
+    if (draft.startTime) startTime = new Date(draft.startTime);
+    endTime = draft.endTime ? new Date(draft.endTime) : null;
+    bodyWeightKg = draft.bodyWeightKg ?? null;
+    rpe = draft.rpe ?? 5;
+    sessionNotes = draft.notes || '';
+    exercises = draft.exercises;
+  } else if (existingWorkout) {
     exercises = [...existingWorkout.strengthExercises].sort((a, b) => a.order - b.order).map(ex => ({
       id: uuid(), name: ex.name, notes: ex.notes || '',
       sets: ex.sets.map(s => newSet({ weightKg: s.weightKg ?? null, reps: s.reps ?? null })),
@@ -209,10 +250,21 @@ export function openStrengthSessionForm({ existingWorkout, routine, repeatFrom }
 
   const allWorkoutsPromise = db.getAll('workouts');
   let save = null;
+  let persistDraft = () => {};
+  const persistWhenHidden = () => { if (document.visibilityState === 'hidden') persistDraft(); };
+  const persistOnPageHide = () => persistDraft();
+  document.addEventListener('visibilitychange', persistWhenHidden);
+  window.addEventListener('pagehide', persistOnPageHide);
+  function stopDraft() {
+    persistDraft = () => {};
+    document.removeEventListener('visibilitychange', persistWhenHidden);
+    window.removeEventListener('pagehide', persistOnPageHide);
+  }
 
   openSheet({
     title: sessionName || (isEditing ? 'Training bearbeiten' : 'Krafttraining'),
     onSave: (close) => save && save(close),
+    onCancel: () => { stopDraft(); clearDraft(); },
     async render(sheet) {
       const allWorkouts = (await allWorkoutsPromise).filter(w => w.id !== existingWorkout?.id);
 
@@ -232,7 +284,7 @@ export function openStrengthSessionForm({ existingWorkout, routine, repeatFrom }
       nameInput.addEventListener('input', () => { sessionName = nameInput.value; sheet.setTitle(sessionName || 'Krafttraining'); });
 
       // Routine gestartet: die Sätze vom letzten Mal stehen als Platzhalter in den Feldern
-      if (routine && !existingWorkout && !repeatFrom) {
+      if (routine && !existingWorkout && !repeatFrom && !draft) {
         for (const ex of exercises) {
           const prev = lastExercise(ex.name);
           if (prev?.sets.length) ex.sets = prev.sets.map(s => newSet({ ghost: { weightKg: s.weightKg ?? null, reps: s.reps ?? null } }));
@@ -309,6 +361,7 @@ export function openStrengthSessionForm({ existingWorkout, routine, repeatFrom }
               weightInput, repsInput, setMenuBtn,
             ]));
           });
+          persistDraft();
         }
         renderSets();
 
@@ -355,6 +408,7 @@ export function openStrengthSessionForm({ existingWorkout, routine, repeatFrom }
       function renderAll() {
         exercisesContainer.innerHTML = '';
         exercises.forEach((ex, i) => exercisesContainer.append(renderExerciseCard(ex, i)));
+        persistDraft();
       }
       renderAll();
 
@@ -384,6 +438,20 @@ export function openStrengthSessionForm({ existingWorkout, routine, repeatFrom }
         el('div', { class: 'section-title', style: 'margin-top:20px' }, 'Notizen zum Training'),
         el('div', { class: 'form-group' }, [el('div', { class: 'form-row' }, notesInput)]),
       );
+
+      persistDraft = () => writeDraft({
+        existingWorkoutId: existingWorkout?.id || null,
+        sessionName,
+        startTime: startInput.value ? new Date(startInput.value).toISOString() : null,
+        endTime: endInput.value ? new Date(endInput.value).toISOString() : null,
+        bodyWeightKg: parseDecimal(bodyWeightInput.value),
+        rpe,
+        notes: notesInput.value,
+        exercises,
+      });
+      // Jede Eingabe und jeder Tipp (Satz hinzufügen/entfernen) landet sofort im Entwurf.
+      for (const type of ['input', 'change', 'click']) sheet.body.addEventListener(type, () => persistDraft());
+      persistDraft();
 
       save = async (close) => {
         let start = new Date(startInput.value);
@@ -417,6 +485,8 @@ export function openStrengthSessionForm({ existingWorkout, routine, repeatFrom }
           }));
 
         await db.put('workouts', workout);
+        stopDraft();
+        clearDraft();
         onDataChanged();
         close();
       };
