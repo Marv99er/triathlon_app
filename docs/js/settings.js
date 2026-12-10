@@ -2,7 +2,7 @@ import { el } from './utils.js';
 import { icon } from './icons.js';
 import { openSheet, showToast, showConfirm } from './ui.js';
 import { db } from './db.js';
-import { getApiKey, setApiKey, syncIntervals } from './intervals.js';
+import { getApiKey, setApiKey, syncIntervals, exportIgnoredIds, importIgnoredIds } from './intervals.js';
 
 const MODES = [
   { id: 'system', label: 'System' },
@@ -97,6 +97,7 @@ export function openSettingsSheet() {
 
 async function exportData() {
   const data = await db.exportAll();
+  data.intervalsIgnored = exportIgnoredIds();
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = el('a', { href: url, download: `trilog-backup-${new Date().toISOString().slice(0, 10)}.json` });
@@ -119,6 +120,7 @@ async function importData(file) {
           const text = await file.text();
           const data = JSON.parse(text);
           await db.importAll(data);
+          importIgnoredIds(data.intervalsIgnored);
           showToast('Import erfolgreich – bitte App neu laden');
         } catch (e) {
           showToast('Import fehlgeschlagen: Datei ungültig');

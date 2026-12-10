@@ -41,6 +41,20 @@ export function ignoreIntervalsActivity(intervalsId) {
   } catch { /* Speicher nicht verfügbar */ }
 }
 
+// Fürs Backup: Nur die Liste gelöschter Garmin-Trainings wandert mit, der API-Schlüssel bewusst nicht.
+export function exportIgnoredIds() {
+  return ignoredIds();
+}
+
+// Beim Import mit der vorhandenen Liste vereinen, damit nichts verloren geht.
+export function importIgnoredIds(list) {
+  if (!Array.isArray(list)) return;
+  const valid = list.filter(id => typeof id === 'string' && id.length > 0 && id.length <= 64).slice(0, 10000);
+  try {
+    localStorage.setItem(IGNORED_STORAGE, JSON.stringify([...new Set([...ignoredIds(), ...valid])]));
+  } catch { /* Speicher nicht verfügbar */ }
+}
+
 export function mapActivity(a) {
   const sportType = SPORT_BY_TYPE[a.type];
   if (!sportType || !a.id || !a.start_date_local || !(a.moving_time > 0)) return null;
