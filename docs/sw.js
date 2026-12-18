@@ -1,4 +1,4 @@
-const CACHE_NAME = 'trilog-v15';
+const CACHE_NAME = 'trilog-v16';
 const FONT_HOSTS = ['fonts.googleapis.com', 'fonts.gstatic.com'];
 const PRECACHE_URLS = [
   './',
@@ -25,7 +25,11 @@ const PRECACHE_URLS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)).then(() => self.skipWaiting())
+    // cache: 'reload' umgeht den Browser-Zwischenspeicher. Sonst landen bis zu 10 Minuten nach
+    // einem Update (so lange cacht GitHub Pages) noch die alten Dateien im neuen Cache.
+    caches.open(CACHE_NAME)
+      .then((cache) => cache.addAll(PRECACHE_URLS.map((url) => new Request(url, { cache: 'reload' }))))
+      .then(() => self.skipWaiting())
   );
 });
 
