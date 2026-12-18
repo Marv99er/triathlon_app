@@ -1,4 +1,4 @@
-const CACHE_NAME = 'trilog-v14';
+const CACHE_NAME = 'trilog-v15';
 const FONT_HOSTS = ['fonts.googleapis.com', 'fonts.gstatic.com'];
 const PRECACHE_URLS = [
   './',

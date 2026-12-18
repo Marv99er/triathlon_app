@@ -202,18 +202,120 @@ export function strengthToPush(workouts) {
     .filter(({ workout, activity }) => workout.intervalsPushed !== fingerprint(activity));
 }
 
-// Sendet alle neuen oder geänderten Krafteinheiten. Rückgabe: Anzahl gesendeter Einheiten.
-export async function pushStrength() {
+function authHeaders(key, json = false) {
+  const h = { Authorization: 'Basic ' + btoa('API_KEY:' + key) };
+  if (json) h['Content-Type'] = 'application/json';
+  return h;
+}
+
+const TRILOG_MARK = '(aus TriLog)';
+
+// Kennung, an der wir eine von TriLog gesendete Einheit in intervals.icu wiedererkennen.
+// Bevorzugt die external_id; fehlt sie, Startzeit + Name (nur bei Einheiten mit TriLog-Vermerk).
+export function trilogKey(a) {
+  if (a.type !== 'WeightTraining') return null;
+  if (a.external_id && a.external_id.startsWith(EXTERNAL_PREFIX)) return a.external_id;
+  if ((a.description || '').includes(TRILOG_MARK)) return `${a.start_date_local}|${a.name}`;
+  return null;
+}
+
+// Reine Funktion: findet doppelte TriLog-Krafteinheiten. Die älteste (kleinste ID) bleibt,
+// alle weiteren mit derselben Kennung werden als Dubletten zurückgegeben.
+export function findStrengthDuplicates(activities) {
+  const groups = new Map();
+  for (const a of activities) {
+    const k = trilogKey(a);
+    if (!k) continue;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(a);
+  }
+  const byId = (x, y) => String(x.id).localeCompare(String(y.id), undefined, { numeric: true });
+  const duplicates = [];
+  for (const list of groups.values()) {
+    if (list.length > 1) duplicates.push(...list.sort(byId).slice(1));
+  }
+  return duplicates;
+}
+
+async function fetchActivities(key, oldest, newest) {
+  const res = await fetch(`https://intervals.icu/api/v1/athlete/0/activities?oldest=${oldest}&newest=${newest}`, {
+    headers: authHeaders(key),
+  });
+  if (res.status === 401 || res.status === 403) throw new Error('auth');
+  if (!res.ok) throw new Error('http ' + res.status);
+  return res.json();
+}
+
+function dateRange(workouts) {
+  const day = 24 * 3600 * 1000;
+  const times = workouts.map(w => new Date(w.date).getTime()).filter(t => !isNaN(t));
+  return {
+    oldest: toDateInputValue(Math.min(...times) - day),
+    newest: toDateInputValue(Math.max(...times) + day),
+  };
+}
+
+// Es darf immer nur ein Sendevorgang gleichzeitig laufen. Zwei parallele Aufrufe (z. B. Abgleich
+// beim Öffnen und "Jetzt abgleichen") haben beim ersten Senden Dubletten erzeugt.
+let pushRunning = null;
+let pushAgain = false;
+
+export function pushStrength() {
+  if (pushRunning) { pushAgain = true; return pushRunning; }
+  pushRunning = (async () => {
+    let sent = 0;
+    do {
+      pushAgain = false;
+      sent += await pushStrengthOnce();
+    } while (pushAgain);
+    return sent;
+  })().finally(() => { pushRunning = null; });
+  return pushRunning;
+}
+
+// Sendet alle neuen oder geänderten Krafteinheiten. Vorher wird in intervals.icu nachgeschaut,
+// was dort schon liegt: Vorhandenes wird aktualisiert (PUT), nur wirklich Neues angelegt.
+async function pushStrengthOnce() {
   const key = getApiKey();
   if (!key) return 0;
   const pending = strengthToPush(await db.getAll('workouts'));
+  if (!pending.length) return 0;
+
+  const { oldest, newest } = dateRange(pending.map(p => p.workout));
+  const remote = await fetchActivities(key, oldest, newest);
+  const remoteByKey = new Map();
+  for (const a of remote) {
+    const k = trilogKey(a);
+    if (k && !remoteByKey.has(k)) remoteByKey.set(k, a.id);
+  }
+
   let sent = 0;
-  for (let i = 0; i < pending.length; i += PUSH_BATCH) {
-    const batch = pending.slice(i, i + PUSH_BATCH);
+  const toCreate = [];
+  for (const p of pending) {
+    const existingId = remoteByKey.get(p.activity.external_id)
+      || remoteByKey.get(`${p.activity.start_date_local}|${p.activity.name}`)
+      || p.workout.intervalsPushedId;
+    if (existingId) {
+      const res = await fetch(`https://intervals.icu/api/v1/activity/${encodeURIComponent(existingId)}`, {
+        method: 'PUT', headers: authHeaders(key, true), body: JSON.stringify(p.activity),
+      });
+      if (res.status === 401 || res.status === 403) throw new Error('auth');
+      if (res.ok) {
+        p.workout.intervalsPushed = fingerprint(p.activity);
+        p.workout.intervalsPushedId = String(existingId);
+        await db.put('workouts', p.workout);
+        sent += 1;
+        continue;
+      }
+      // Gibt es sie dort nicht mehr (z. B. von Hand gelöscht), wird sie neu angelegt.
+    }
+    toCreate.push(p);
+  }
+
+  for (let i = 0; i < toCreate.length; i += PUSH_BATCH) {
+    const batch = toCreate.slice(i, i + PUSH_BATCH);
     const res = await fetch('https://intervals.icu/api/v1/athlete/0/activities/manual/bulk', {
-      method: 'POST',
-      headers: { Authorization: 'Basic ' + btoa('API_KEY:' + key), 'Content-Type': 'application/json' },
-      body: JSON.stringify(batch.map(p => p.activity)),
+      method: 'POST', headers: authHeaders(key, true), body: JSON.stringify(batch.map(p => p.activity)),
     });
     if (res.status === 401 || res.status === 403) throw new Error('auth');
     if (!res.ok) throw new Error('http ' + res.status);
@@ -228,6 +330,38 @@ export async function pushStrength() {
     }
   }
   return sent;
+}
+
+// Sucht Dubletten in intervals.icu, ohne etwas zu ändern. Rückgabe: Liste zum Anzeigen.
+export async function listStrengthDuplicates() {
+  const key = getApiKey();
+  if (!key) return [];
+  const strength = (await db.getAll('workouts')).filter(w => w.sportType === 'strength' && w.date);
+  if (!strength.length) return [];
+  const { oldest, newest } = dateRange(strength);
+  return findStrengthDuplicates(await fetchActivities(key, oldest, newest));
+}
+
+// Löscht die übergebenen Dubletten in intervals.icu. Rückgabe: Anzahl gelöschter Einheiten.
+export async function deleteStrengthDuplicates(duplicates) {
+  const key = getApiKey();
+  let deleted = 0;
+  for (const a of duplicates) {
+    const res = await fetch(`https://intervals.icu/api/v1/activity/${encodeURIComponent(a.id)}`, {
+      method: 'DELETE', headers: authHeaders(key),
+    });
+    if (res.ok) deleted += 1;
+  }
+  // Verweise in TriLog auf gelöschte Dubletten entfernen, damit beim nächsten Senden die
+  // verbliebene Einheit gefunden und aktualisiert wird.
+  const gone = new Set(duplicates.map(a => String(a.id)));
+  for (const w of await db.getAll('workouts')) {
+    if (w.intervalsPushedId && gone.has(w.intervalsPushedId)) {
+      delete w.intervalsPushedId;
+      await db.put('workouts', w);
+    }
+  }
+  return deleted;
 }
 
 // Beim Löschen in TriLog auch in intervals.icu entfernen. Fehler sind hier nicht schlimm.

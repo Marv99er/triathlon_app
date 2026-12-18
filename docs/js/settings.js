@@ -2,7 +2,7 @@ import { el } from './utils.js';
 import { icon } from './icons.js';
 import { openSheet, showToast, showConfirm } from './ui.js';
 import { db } from './db.js';
-import { getApiKey, setApiKey, syncIntervals, exportIgnoredIds, importIgnoredIds } from './intervals.js';
+import { getApiKey, setApiKey, syncIntervals, exportIgnoredIds, importIgnoredIds, listStrengthDuplicates, deleteStrengthDuplicates } from './intervals.js';
 
 const MODES = [
   { id: 'system', label: 'System' },
@@ -72,6 +72,29 @@ export function openSettingsSheet() {
         }
       } }, 'Jetzt abgleichen');
 
+      // Erst anzeigen, was gelöscht würde, dann nach Bestätigung löschen.
+      const dupBtn = el('button', { class: 'btn btn-secondary btn-block', onclick: async () => {
+        if (!getApiKey()) { showToast('Bitte zuerst den API-Schlüssel eintragen'); return; }
+        let duplicates;
+        try {
+          duplicates = await listStrengthDuplicates();
+        } catch (e) {
+          showToast(e.message === 'auth' ? 'API-Schlüssel ungültig' : 'Prüfung fehlgeschlagen (Netzwerk?)');
+          return;
+        }
+        if (!duplicates.length) { showToast('Keine doppelten Krafteinheiten gefunden'); return; }
+        const lines = duplicates
+          .map(a => `${(a.start_date_local || '').slice(0, 10).split('-').reverse().join('.')} ${a.name || 'Krafttraining'}`)
+          .join(', ');
+        showConfirm({
+          title: `${duplicates.length} doppelte Krafteinheit${duplicates.length === 1 ? '' : 'en'} in intervals.icu: ${lines}. Je eine Einheit bleibt erhalten, nur die Kopien werden gelöscht.`,
+          actions: [{ label: `${duplicates.length} Kopie${duplicates.length === 1 ? '' : 'n'} löschen`, destructive: true, onClick: async () => {
+            const n = await deleteStrengthDuplicates(duplicates);
+            showToast(`${n} Kopie${n === 1 ? '' : 'n'} gelöscht`);
+          } }],
+        });
+      } }, 'Doppelte Krafteinheiten prüfen');
+
       sheet.body.append(
         el('div', { class: 'section-title' }, 'Erscheinungsbild'),
         el('div', { class: 'form-group' }, radioList),
@@ -83,6 +106,7 @@ export function openSettingsSheet() {
             'Den Schlüssel findest du auf intervals.icu unter Settings → Developer Settings → API Key.'),
           el('div', { class: 'form-group' }, el('div', { class: 'form-row align-left' }, keyInput)),
           syncBtn,
+          dupBtn,
         ]),
         el('div', { class: 'section-title', style: 'margin-top:24px' }, 'Daten'),
         el('div', { class: 'card', style: 'display:flex;flex-direction:column;gap:10px' }, [
