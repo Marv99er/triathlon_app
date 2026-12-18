@@ -3,7 +3,7 @@ import { icon } from './icons.js';
 import { openSheet, showActionMenu, showConfirm, showToast, durationRow, fab } from './ui.js';
 import { db, uuid } from './db.js';
 import { parseTCX } from './tcx.js';
-import { ignoreIntervalsActivity } from './intervals.js';
+import { ignoreIntervalsActivity, deletePushedStrength } from './intervals.js';
 
 let onDataChanged = () => {};
 export function setOnDataChanged(fn) { onDataChanged = fn; }
@@ -258,6 +258,7 @@ export function openWorkoutDetail(workout) {
             title: 'Training wirklich löschen?',
             actions: [{ label: 'Löschen', destructive: true, onClick: async () => {
               ignoreIntervalsActivity(workout.intervalsId);
+              await deletePushedStrength(workout);
               await db.delete('workouts', workout.id);
               onDataChanged();
               s.close();

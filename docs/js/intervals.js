@@ -138,5 +138,106 @@ export async function syncIntervals({ force = false } = {}) {
   const activities = await res.json();
   const toSave = mergeActivities(activities, await db.getAll('workouts'), ignoredIds());
   for (const workout of toSave) await db.put('workouts', workout);
-  return { status: 'ok', changed: toSave.length };
+
+  // Danach Krafteinheiten in die andere Richtung senden (neue, geänderte, beim ersten Mal alle).
+  const pushed = await pushStrength();
+  return { status: 'ok', changed: toSave.length, pushed };
+}
+
+// ---------- Krafttraining an intervals.icu senden ----------
+// Kraft wird in TriLog wie ein Tagebuch eingetragen und nicht mit der Uhr aufgezeichnet.
+// Damit intervals.icu (und HealthZent) sie trotzdem kennt, schicken wir jede Krafteinheit
+// als manuelle Aktivität "WeightTraining" dorthin. Die TriLog-ID wird als external_id
+// mitgegeben: intervals.icu aktualisiert dann eine schon vorhandene Einheit, statt sie
+// doppelt anzulegen. Zurück nach TriLog kommt sie nicht, weil der Abgleich oben
+// WeightTraining bewusst ignoriert.
+
+const EXTERNAL_PREFIX = 'trilog-';
+const PUSH_BATCH = 50;
+
+function pad(n) { return String(n).padStart(2, '0'); }
+
+// intervals.icu erwartet die lokale Startzeit ohne Zeitzone, z. B. 2026-12-18T06:15:00
+export function localIso(dateLike) {
+  const d = new Date(dateLike);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatSets(sets) {
+  return sets.map(s => {
+    const reps = s.reps != null ? `${s.reps}` : '?';
+    return s.weightKg != null ? `${reps} x ${String(s.weightKg).replace('.', ',')} kg` : `${reps} Wdh.`;
+  }).join(', ');
+}
+
+// Reine Funktion: TriLog-Krafteinheit -> intervals.icu-Aktivität
+export function strengthToActivity(w) {
+  const exercises = [...(w.strengthExercises || [])].sort((a, b) => a.order - b.order);
+  const lines = exercises.map(ex => `${ex.name}: ${formatSets(ex.sets || [])}`);
+  if (w.notes) lines.push('', w.notes);
+  const activity = {
+    external_id: EXTERNAL_PREFIX + w.id,
+    type: 'WeightTraining',
+    name: w.routineName || 'Krafttraining',
+    start_date_local: localIso(w.date),
+    moving_time: Math.max(60, Math.round(w.durationSeconds || 0)),
+    elapsed_time: Math.max(60, Math.round(w.durationSeconds || 0)),
+    description: lines.join('\n') + '\n\n(aus TriLog)',
+  };
+  // Mit RPE kann intervals.icu eine Trainingsbelastung berechnen (Session-RPE x Minuten).
+  if (Number.isInteger(w.rpe) && w.rpe >= 1 && w.rpe <= 10) activity.icu_rpe = w.rpe;
+  return activity;
+}
+
+// Ein Fingerabdruck des gesendeten Inhalts: ändert sich die Einheit, wird sie neu gesendet.
+function fingerprint(activity) {
+  return JSON.stringify(activity);
+}
+
+// Reine Funktion: Welche Krafteinheiten müssen (neu) gesendet werden?
+export function strengthToPush(workouts) {
+  return workouts
+    .filter(w => w.sportType === 'strength' && w.date && !w.intervalsId)
+    .map(w => ({ workout: w, activity: strengthToActivity(w) }))
+    .filter(({ workout, activity }) => workout.intervalsPushed !== fingerprint(activity));
+}
+
+// Sendet alle neuen oder geänderten Krafteinheiten. Rückgabe: Anzahl gesendeter Einheiten.
+export async function pushStrength() {
+  const key = getApiKey();
+  if (!key) return 0;
+  const pending = strengthToPush(await db.getAll('workouts'));
+  let sent = 0;
+  for (let i = 0; i < pending.length; i += PUSH_BATCH) {
+    const batch = pending.slice(i, i + PUSH_BATCH);
+    const res = await fetch('https://intervals.icu/api/v1/athlete/0/activities/manual/bulk', {
+      method: 'POST',
+      headers: { Authorization: 'Basic ' + btoa('API_KEY:' + key), 'Content-Type': 'application/json' },
+      body: JSON.stringify(batch.map(p => p.activity)),
+    });
+    if (res.status === 401 || res.status === 403) throw new Error('auth');
+    if (!res.ok) throw new Error('http ' + res.status);
+    const created = await res.json().catch(() => []);
+    const idByExternal = new Map((Array.isArray(created) ? created : []).map(a => [a.external_id, a.id]));
+    for (const { workout, activity } of batch) {
+      workout.intervalsPushed = fingerprint(activity);
+      const remoteId = idByExternal.get(activity.external_id);
+      if (remoteId) workout.intervalsPushedId = String(remoteId);
+      await db.put('workouts', workout);
+      sent += 1;
+    }
+  }
+  return sent;
+}
+
+// Beim Löschen in TriLog auch in intervals.icu entfernen. Fehler sind hier nicht schlimm.
+export async function deletePushedStrength(workout) {
+  const key = getApiKey();
+  if (!key || !workout?.intervalsPushedId) return;
+  try {
+    await fetch(`https://intervals.icu/api/v1/activity/${encodeURIComponent(workout.intervalsPushedId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Basic ' + btoa('API_KEY:' + key) },
+    });
+  } catch { /* offline: dann bleibt sie in intervals.icu stehen */ }
 }

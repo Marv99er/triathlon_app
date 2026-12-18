@@ -3,6 +3,7 @@ import { icon } from './icons.js';
 import { openSheet, showActionMenu, showConfirm, fab, enableDragReorder } from './ui.js';
 import { db, uuid } from './db.js';
 import { rpeText } from './log.js';
+import { pushStrength } from './intervals.js';
 
 let onDataChanged = () => {};
 export function setOnDataChanged(fn) { onDataChanged = fn; }
@@ -489,6 +490,8 @@ export function openStrengthSessionForm({ existingWorkout, routine, repeatFrom, 
         clearDraft();
         onDataChanged();
         close();
+        // Gleich an intervals.icu schicken; klappt es nicht (offline), holt der nächste Abgleich es nach.
+        pushStrength().catch(() => {});
       };
     },
   });
